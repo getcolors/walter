@@ -66,6 +66,14 @@ class ConfigTest(unittest.TestCase):
         with self.assertRaises(DeployError):
             self.load({'nix-packages': ['atuin']})
 
+    def test_emacs_config_repo_rejects_a_second_emacs(self):
+        repo = {'emacs-config-repo': 'https://example.com/emacs.git', 'github-account': 'synthetic', 'git-email': 'synthetic@example.com'}
+        for package in ('emacs', 'emacs-nox', 'emacs30', 'emacs-pgtk'):
+            with self.subTest(package=package), self.assertRaisesRegex(DeployError, 'remove Emacs variants'):
+                self.load({**repo, 'nix-packages': [package]})
+        self.load({**repo, 'nix-packages': ['emacs-lsp-booster', 'tmux']})
+        self.load({'nix-packages': ['emacs-nox']})
+
     def test_gws_requires_boolean_and_node_runtime(self):
         c, _ = self.load()
         self.assertIs(c['gws'], False)

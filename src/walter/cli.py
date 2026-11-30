@@ -16,12 +16,15 @@ from pocketdeploy.aws import AWS
 from pocketdeploy.host import Host
 from pocketdeploy.runtime import initialize, session, recorded_operation, delete_compute
 from pocketdeploy.output import Reporter
-from pocketdeploy import vault
+from pocketdeploy import state_lock, vault
 from .config import load
 from . import controller
 
 COMMANDS = ('init', 'plan', 'converge', 'status', 'ssh', 'ssh-install', 'ssh-uninstall',
-            'converge-nix', 'converge-asdf', 'delete', 'vault-save', 'vault-restore')
+            'converge-nix', 'converge-asdf', 'delete', 'vault-save', 'vault-restore',
+            'lock-status', 'lock-break')
+# Commands that change state or the recovery set hold the vault lease (state-lock: vault).
+LOCKED = ('init', 'converge', 'converge-nix', 'converge-asdf', 'delete', 'vault-save', 'ssh-install')
 
 
 class Parser(argparse.ArgumentParser):
@@ -43,6 +46,13 @@ def parser():
     p.add_argument('--version', help='Exact Vault state version to restore')
     p.add_argument('--destination', help='Restore directory with matching colors.yml')
     p.add_argument('--overwrite', action='store_true')
+    p.add_argument('--restore', action='store_true',
+                   help='With state-lock: vault, restore a stale local recovery set under the lease first')
+    p.add_argument('--label', help='Vault lease holder label (plaintext; never secrets)')
+    p.add_argument('--force-lock', action='store_true', help="Break another holder's lease, then run")
+    p.add_argument('--observed-generation', type=int, help='Lease generation to break, for lock-break/--force-lock')
+    p.add_argument('--reason', help='Why the lease is broken, for lock-break/--force-lock')
+    p.add_argument('--yes', action='store_true', help='Confirm lock-break/--force-lock non-interactively')
     return p
 
 
@@ -57,8 +67,26 @@ def execute(args, reporter):
         raise DeployError('Interactive SSH does not support --json.', code='invalid_usage')
     if (args.document or args.version or args.destination or args.overwrite) and args.command != 'vault-restore':
         raise DeployError('Restore options require vault-restore.', code='invalid_usage')
+    lockable = args.command in LOCKED and not args.dry_run
+    if (args.restore or args.label is not None or args.force_lock) and not lockable:
+        raise DeployError('--restore, --label and --force-lock apply only to commands that take the vault lock.', code='invalid_usage')
+    if (args.observed_generation is not None or args.reason or args.yes) and not (args.command == 'lock-break' or args.force_lock):
+        raise DeployError('--observed-generation, --reason and --yes apply only to lock-break and --force-lock.', code='invalid_usage')
     config, deployment = load(args.file)
     root = Path(deployment['_root'])
+    if args.command in ('lock-status', 'lock-break'):
+        if not deployment.get('vault-id'):
+            raise DeployError('Vault is not configured.')
+        if args.command == 'lock-break':
+            return {'profile': config['profile'], **state_lock.lock_break(deployment, args.observed_generation, args.reason, args.yes)}
+        state_path = local_path(root, deployment['state-file'])
+        return {'profile': config['profile'], **state_lock.status({**deployment, 'state-lock': 'vault'}, state_path)}
+    if (args.restore or args.label is not None or args.force_lock) and not state_lock.enabled(deployment):
+        raise DeployError('Lock options require state-lock: vault.', code='invalid_usage')
+    force = None
+    if args.force_lock:
+        state_lock.confirm_break(deployment, args.observed_generation, args.reason, args.yes)
+        force = {'observed_generation': args.observed_generation, 'reason': args.reason}
     if args.command == 'vault-restore':
         destination = Path(args.destination).absolute() if args.destination else root
         destination.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -67,20 +95,27 @@ def execute(args, reporter):
     if args.command == 'ssh-uninstall':
         # No provider access or identity generation is needed to remove owned aliases.
         return {'profile': config['profile'], 'aliases_removed': controller.aliases(config, deployment, Host(deployment, None, root), remove=True)}
-    read_only = args.command in ('plan', 'status') or args.dry_run
+    # Interactive SSH writes no state, so it never holds the vault lease.
+    read_only = args.command in ('plan', 'status', 'ssh') or args.dry_run
     with session(deployment, read_only=read_only,
                  allow_create=args.command in ('init', 'plan', 'converge'),
-                 provider_factory={'google': GCP, 'oci': OCI, 'hcloud': HCloud, 'aws': AWS}[config['provider-compute']]) as context:
-        state, cloud, host = context.state, context.cloud, context.host
+                 provider_factory={'google': GCP, 'oci': OCI, 'hcloud': HCloud, 'aws': AWS}[config['provider-compute']],
+                 command=args.command, restore=args.restore, label=args.label, force=force) as context:
+        state, cloud, host, lease = context.state, context.cloud, context.host, context.lease
         if args.command == 'init':
             return initialize(deployment, state, host, root)
         if args.command == 'vault-save':
+            if lease is not None:
+                lease.final_save = False  # This checkpoint is the save.
+                return lease.checkpoint(state)
             return vault.save(deployment, state, root)
         if args.command == 'status':
             observed = cloud.inspect()
             result = {'profile': config['profile'], 'state': state.safe_status(), 'resources': observed}
             if observed.get('compute'):
                 result['provisioning'] = controller.remote(host, cloud.connection(), config, 'status')
+            if state_lock.enabled(deployment):
+                result.update(state_lock.status(deployment, local_path(root, deployment['state-file'])))
             return result
         if read_only:
             if args.command == 'delete':
@@ -102,7 +137,7 @@ def execute(args, reporter):
             return {'profile': config['profile'], 'aliases_changed': controller.aliases(config, deployment, host, connection)}
         with recorded_operation(state, args.command, deployment['_desired_hash']) as operation:
             if args.command == 'converge':
-                result = asyncio.run(controller.converge(config, deployment, state, cloud, host, operation, reporter))
+                result = asyncio.run(controller.converge(config, deployment, state, cloud, host, operation, reporter, lease=lease))
             elif args.command in ('converge-nix', 'converge-asdf'):
                 result = controller.complete_remote(state, operation, {**deployment, '_walter': config}, host, cloud.connection(), args.command)
             elif args.command == 'delete':

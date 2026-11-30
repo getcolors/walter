@@ -11,10 +11,10 @@ import time
 import uuid
 from graphlib import TopologicalSorter
 
-from blue.workflow import workflow, run as run_workflow
+from blue.workflow import workflow, advice_add_all, run as run_workflow
 from dotfiles.render import render_profile
 from pocketdeploy.common import DeployError, run
-from pocketdeploy import diagnostics
+from pocketdeploy import diagnostics, state_lock
 from .remote import OPERATIONS
 from pocketdeploy.runtime import initialize
 from . import ssh_config
@@ -163,7 +163,7 @@ def complete_remote(state, operation, config, host, connection, action, **privat
     return result
 
 
-async def converge(config, deployment, state, cloud, host, operation, reporter, *, install_aliases=True):
+async def converge(config, deployment, state, cloud, host, operation, reporter, *, install_aliases=True, lease=None):
     results, private = {}, {}
     failure = None
 
@@ -313,6 +313,8 @@ async def converge(config, deployment, state, cloud, host, operation, reporter, 
         fn, *next_steps = steps[name]
         async def safe(opts):
             nonlocal failure
+            if lease is not None:
+                lease.progress = name
             try:
                 with reporter.stage(name):
                     if inspect.iscoroutinefunction(fn):
@@ -326,10 +328,15 @@ async def converge(config, deployment, state, cloud, host, operation, reporter, 
                 failure = DeployError('Walter stage failed; private output suppressed.', stage=name)
             return {**opts, 'blue/exit': 1, 'blue/err': str(failure)}
         return [safe, *next_steps]
+    flow = workflow(start='preflight', wire_fn=wire)
+    if lease is not None:
+        # PocketDeploy's vault lease advice: prove the lease before each stage and
+        # checkpoint the recovery set after stages that change state.
+        flow = advice_add_all(flow, 'around', 'state-lock', state_lock.advice(lease, state))
     try:
-        outcome = await run_workflow(workflow(start='preflight', wire_fn=wire), {})
+        outcome = await run_workflow(flow, {})
         if outcome.get('blue/exit'):
-            raise failure or DeployError('Walter convergence failed.')
+            raise failure or (lease.failure if lease is not None else None) or DeployError('Walter convergence failed.')
         return {'profile': config['profile'], 'connection': results['connection'],
                 'provisioning': results['provisioning']}
     finally:

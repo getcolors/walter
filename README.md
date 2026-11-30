@@ -119,8 +119,10 @@ owned snippet `~/.ssh/config.d/00-walter-<profile>.conf`, written under PocketDe
 common lock; `~/.ssh/config` is never rewritten and must load `Include config.d/*`
 at top level or under `Host *`, before options that apply to the aliases. An owned block left in
 `~/.ssh/config` by an older Walter is refused until moved into that snippet.
-One controller at a time is supported. There is no backend bucket. Missing state
-or authority requires recovery, not adoption by name. Host bootstrap keys rotate
+By default (`state-lock: local`) one controller at a time is supported. With
+`state-lock: vault`, controllers on several machines coordinate through
+PocketDeploy's exclusive VaultContext lease (see Vault recovery below). There is
+no backend bucket. Missing state or authority requires recovery, not adoption by name. Host bootstrap keys rotate
 before application credentials are transmitted. `ssh-install` refreshes owned
 primary/seat aliases; `ssh-uninstall` removes only aliases. `ssh` resolves the live
 owned address and supports `--ssh-command` for explicit commands.
@@ -330,6 +332,46 @@ Save after successful mutations and after failures that changed resource state.
 Place matching Git configuration in the destination first. Restore never runs a
 deployment or sources private bindings. Review `plan` before takeover. Old recovery
 checkpoints may require reconciliation against live resources.
+
+### Several controllers: `state-lock: vault`
+
+```yaml
+vault-id: YOUR_DEDICATED_VAULT_ID
+state-lock: vault          # default: local
+state-lock-ttl: 900        # lease seconds, 30–3600; renewed every ttl/3
+state-lock-label: alice@laptop  # optional; --label overrides; plaintext, no secrets
+```
+
+This uses PocketDeploy's vault lease unchanged and requires a VaultContext
+release with vault locks (`2026-11-20.1` or later) and an unlocked session.
+`init`, `converge`, `converge-nix`, `converge-asdf`, `delete`, `ssh-install` and
+`vault-save` acquire the lease, compare the local recovery set with the vault
+receipt, prove the lease before each converge stage, checkpoint the set (files
+first, SQLite last, fenced) after state changes and before provider requests,
+save a final checkpoint (including failed runs) and release it. `vault-save` is
+that fenced checkpoint; unfenced saves are refused once a vault has been locked.
+`plan`, `status` and `ssh` never take the lease; `status` reports its holder.
+
+A held lease fails at once with `vault_lock_held` and the holder's label. A local
+set that is behind the vault fails with `vault_local_mismatch`; run the command
+again with `--restore` to restore the last committed checkpoint under the lease
+first. If private bindings were restored, refresh the trusted shell and rerun.
+`--restore` needs a machine that has synced before. On a new machine, clone the
+deployment repository, unlock VaultContext, find the state document's current
+version with `./walter lock-status`, run `./walter vault-restore --document
+DOCUMENT --version VERSION`, then operate normally: the first locked run adopts
+the restored ledger after verifying it matches the vault.
+
+```sh
+./walter lock-status
+./walter lock-break --observed-generation N --reason crashed --yes  # owner only
+./walter converge --force-lock --observed-generation N --reason crashed --yes
+```
+
+The first locked run adopts an existing dedicated vault only when its documents
+match the local ledger; save a checkpoint with the previous release first. The
+vault must hold exactly one deployment. `vaultcontext lock clear-policy` (owner
+only) allows unfenced saves again.
 
 Deletion requires `compute-prevent-destroy: false`. Review `delete --dry-run`,
 then `delete` removes owned compute, boot storage, firewall rules and local SSH

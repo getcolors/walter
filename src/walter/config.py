@@ -38,7 +38,8 @@ TOOLS = {'github-account', 'git-email', 'emacs-config-repo', 'emacs-config-dest'
          'clone-orgs', 'clone-repos', 'atuin-username', 'seed-agent-credentials'}
 SHARED = {'state-file', 'ssh-user', 'ssh-private-key-file', 'ssh-public-key-file',
           'ssh-host-private-key-file', 'ssh-host-public-key-file', 'ssh-known-hosts-file',
-          'vault-id', 'vault-state-document-id', 'vault-command', 'compute-require-existing-state'}
+          'vault-id', 'vault-state-document-id', 'vault-command', 'compute-require-existing-state',
+          'state-lock', 'state-lock-ttl', 'state-lock-label'}
 KEYS = (set(DEFAULTS) | TOOLS | SHARED | OCI | AWS | HCLOUD | {'profile', 'google-region'} |
         {'google-' + k for k in GOOGLE})
 PROVIDERS = ('google', 'oci', 'hcloud', 'aws')
@@ -79,6 +80,10 @@ def validate(c):
         raise DeployError('Google zone must belong to google-region.')
     if 'atuin' in _strings(c, 'nix-packages', r'[A-Za-z0-9_+.-]+'):
         raise DeployError('Atuin uses its official installer; remove it from nix-packages.')
+    if c.get('emacs-config-repo') and any(re.fullmatch(r'emacs[0-9]*(-(nox|gtk[0-9]*|pgtk|unstable))?', p)
+                                          for p in c.get('nix-packages', [])):
+        # Walter adds the full emacs package itself; a second Emacs collides on bin/emacs.
+        raise DeployError('emacs-config-repo installs emacs; remove Emacs variants from nix-packages.')
     _strings(c, 'clone-orgs', r'[A-Za-z0-9][A-Za-z0-9-]*')
     _strings(c, 'clone-repos', r'[A-Za-z0-9][A-Za-z0-9-]*/(?!\.{1,2}$)[A-Za-z0-9_.-]+')
     agents = _strings(c, 'agent-tools')
