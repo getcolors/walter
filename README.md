@@ -329,7 +329,10 @@ Save after successful mutations and after failures that changed resource state.
   --destination /absolute/recovery/directory
 ```
 
-Place matching Git configuration in the destination first. Restore never runs a
+Place the deployment's `colors.yml` from Git in the destination first. It may
+differ from the configuration used when the checkpoint was saved: `colors.yml` is
+desired state, so checkpoints record neither its hash nor a Git commit, and
+converging or saving with uncommitted edits is fine. Restore never runs a
 deployment or sources private bindings. Review `plan` before takeover. Old recovery
 checkpoints may require reconciliation against live resources.
 
