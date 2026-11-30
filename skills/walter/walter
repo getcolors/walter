@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#     "walter @ git+https://github.com/getcolors/walter.git@8071d904bfb380512d1ad0324f3edbfb2a5b2bda",
+#     "walter @ git+https://github.com/getcolors/walter.git@9d26dfaeb56b747bc0afc5134ae85cd27766b3f8",
 # ]
 # ///
 """Portable Walter; configuration follows the caller, never the launcher."""
